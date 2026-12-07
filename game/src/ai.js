@@ -1,150 +1,178 @@
-// The AI: every player the human does not control. Teammates spread out and make
-// runs when their side has the ball; opponents press the carrier and mark
-// goal-side when they do not; goalkeepers hold their line and dive at shots.
-// One function per player per step, driven by the ball, not by scripted paths.
-import { BALL, GOAL, GOAL_CENTRE_Y, PITCH, PLAYER } from './config.js';
+// AI for every player the human is not controlling: teammates spread and
+// make runs, opponents press the carrier and mark goal-side, and the keeper
+// holds his line tracking the ball and dives at shots.
+//
+// decide(state, p) returns what the player wants this step:
+//   { mx, my }  normalised move direction (0,0 to stand still)
+//   sprint      whether to sprint (stamina still applies in world.js)
+//   speed       max speed this step (keepers dive faster than they track)
+//   shootFrac   null, or 0..1 charge fraction to shoot with right now
+//   shootAimErr aim wobble in px, applied by world.js
+//   pass        whether to pass to the best-placed teammate right now
 
-function clamp(value, min, max) {
-  return Math.max(min, Math.min(max, value));
-}
+import { PITCH, CENTER, GOAL_MOUTH, PHYS } from './config.js';
 
 function dist(a, b) {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-/** Where this player wants to be when their team has the ball: pushed up the pitch. */
-function attackSpot(player, world) {
-  const team = player.team;
-  const push = team === 0 ? 130 : -130;
-  const ball = world.state.ball;
-  let x = player.hx + push;
-  let y = player.hy;
-  if (player.role === 'FW') {
-    x = player.hx + push * 1.7;
-    y = clamp(ball.y * 0.5 + GOAL_CENTRE_Y * 0.5, PITCH.y0 + 60, PITCH.y1 - 60);
-  } else if (player.role === 'MF') {
-    x = clamp(ball.x + (team === 0 ? -90 : 90), PITCH.x0 + 80, PITCH.x1 - 80);
-    y = clamp(ball.y * 0.6 + GOAL_CENTRE_Y * 0.4, PITCH.y0 + 60, PITCH.y1 - 60);
-  }
-  return { x: clamp(x, PITCH.x0 + 30, PITCH.x1 - 30), y: clamp(y, PITCH.y0 + 30, PITCH.y1 - 30) };
+function toward(from, to) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1) return { mx: 0, my: 0 };
+  return { mx: dx / len, my: dy / len };
 }
 
-/** Where this player wants to be when the other team has the ball: goal-side. */
-function defendSpot(player, world) {
-  const ball = world.state.ball;
-  const ownGoalX = player.team === 0 ? PITCH.x0 : PITCH.x1;
-  const pull = player.team === 0 ? -90 : 90;
-  let x = player.hx + pull * 0.6;
-  let y = player.hy;
-  if (player.role === 'FW') {
-    x = clamp(ball.x + (player.team === 0 ? -160 : 160), PITCH.x0 + 60, PITCH.x1 - 60);
-    y = clamp(ball.y, PITCH.y0 + 60, PITCH.y1 - 60);
-  } else if (player.role === 'MF') {
-    x = clamp((ball.x + ownGoalX) / 2, PITCH.x0 + 80, PITCH.x1 - 80);
-    y = clamp(ball.y * 0.5 + GOAL_CENTRE_Y * 0.5, PITCH.y0 + 60, PITCH.y1 - 60);
-  }
-  return { x: clamp(x, PITCH.x0 + 30, PITCH.x1 - 30), y: clamp(y, PITCH.y0 + 30, PITCH.y1 - 30) };
+function idle() {
+  return { mx: 0, my: 0, sprint: false, speed: PHYS.playerSpeed, shootFrac: null, shootAimErr: 0, pass: false };
 }
 
-function updateGoalkeeper(player, world, dt) {
-  const state = world.state;
+export function decide(state, p) {
   const ball = state.ball;
-  const ownGoalX = player.team === 0 ? PITCH.x0 : PITCH.x1;
-  const lineX = ownGoalX + (player.team === 0 ? 26 : -26);
-  const ballComing = ball.carrier === null && Math.hypot(ball.vx, ball.vy) > 480;
-  const towardGoal = ballComing && (player.team === 0 ? ball.vx < 0 : ball.vx > 0);
-  const close = Math.abs(ball.x - ownGoalX) < 300;
-  let tx;
-  let ty;
-  let speed = PLAYER.goalkeeperSpeed;
-  if (towardGoal && close && player.diveTimer <= 0) {
-    // Dive at the shot: meet it where it will cross the line.
-    player.diveTimer = 0.9;
-    const travel = Math.abs((ownGoalX - ball.x) / (ball.vx || 1));
-    tx = lineX;
-    ty = clamp(ball.y + ball.vy * travel, GOAL_CENTRE_Y - GOAL.halfHeight - 30, GOAL_CENTRE_Y + GOAL.halfHeight + 30);
-    speed = PLAYER.diveSpeed;
-  } else {
-    if (player.diveTimer > 0) player.diveTimer -= dt;
-    tx = lineX;
-    ty = clamp(ball.y * 0.55 + GOAL_CENTRE_Y * 0.45, GOAL_CENTRE_Y - 90, GOAL_CENTRE_Y + 90);
-  }
-  world.movePlayer(player, tx, ty, dt, speed);
-}
+  const myGoalX = p.team === 0 ? PITCH.x0 : PITCH.x1;
+  const oppGoalX = p.team === 0 ? PITCH.x1 : PITCH.x0;
+  const dir = p.team === 0 ? 1 : -1; // attack direction along x
+  const out = idle();
 
-function updateOutfield(player, world, dt, isAttract) {
-  const state = world.state;
-  const ball = state.ball;
+  // ---- Goalkeeper: hold the line, track the ball, dive at shots. ----
+  if (p.role === 'GK') {
+    const lineX = myGoalX + (p.team === 0 ? 20 : -20);
+    // Track the ball's height with a half-hearted follow, clamped near the
+    // middle: a keeper glued to the ball's line is unbeatable, and one glued
+    // to the centre never saves anything.
+    let targetY = CENTER.y + (ball.y - CENTER.y) * 0.45;
+    targetY = Math.max(CENTER.y - 70, Math.min(CENTER.y + 70, targetY));
+    const ballSpeed = Math.hypot(ball.vx, ball.vy);
+    const ballToGoal = Math.abs(ball.x - myGoalX);
+    const incoming = !ball.carrier && ballSpeed > 600 && ballToGoal < PHYS.keeperShotTrigger
+      && Math.sign(ball.vx) === -dir; // moving toward the goal I defend
+    if (incoming) {
+      if (p.reactT > 0) {
+        // Frozen for a beat: a keeper who reacts instantly saves everything.
+        // state.dt is the fixed step world.js is running, so this counts
+        // down in real step time rather than assuming a frame rate.
+        p.reactT -= state.dt || 1 / 60;
+        out.mx = 0;
+        out.my = 0;
+        return out;
+      }
+      // Dive at where the ball will cross the line, not where it is now.
+      const t = ball.vx !== 0 ? (myGoalX - ball.x) / ball.vx : 0;
+      const crossY = ball.y + ball.vy * Math.max(0, t);
+      out.speed = PHYS.keeperDiveSpeed;
+      const mv = toward(p, { x: lineX, y: Math.max(GOAL_MOUTH.top - 6, Math.min(GOAL_MOUTH.bottom + 6, crossY)) });
+      out.mx = mv.mx;
+      out.my = mv.my;
+      return out;
+    }
+    p.reactT = PHYS.keeperReactTime;
+    // Slow loose ball near my goal: come and claim it.
+    if (!ball.carrier && ballSpeed < PHYS.trapSpeed && dist(p, ball) < 130) {
+      out.speed = PHYS.keeperTrackSpeed;
+      const mv = toward(p, ball);
+      out.mx = mv.mx;
+      out.my = mv.my;
+      return out;
+    }
+    out.speed = PHYS.keeperTrackSpeed;
+    const mv = toward(p, { x: lineX, y: targetY });
+    // Ease in: do not jitter when already on the spot.
+    if (Math.abs(p.y - targetY) < 4 && Math.abs(p.x - lineX) < 4) {
+      out.mx = 0;
+      out.my = 0;
+    } else {
+      out.mx = mv.mx;
+      out.my = mv.my;
+    }
+    return out;
+  }
+
   const carrier = ball.carrier;
-  const myTeamHasIt = carrier !== null && carrier.team === player.team;
-  const iAmCarrier = carrier === player;
+  const myTeamHasBall = carrier && carrier.team === p.team;
+  const mates = state.players.filter((q) => q.team === p.team && q !== p);
+  const foes = state.players.filter((q) => q.team !== p.team);
 
-  if (iAmCarrier) {
-    // Dribble at the goal; shoot when close and roughly lined up, pass when
-    // pressed hard or when a teammate is clearly freer.
-    const goalX = world.goalXFor(player.team);
-    const goalDist = Math.hypot(goalX - player.x, GOAL_CENTRE_Y - player.y);
-    let nearestFoe = Infinity;
-    for (const foe of state.players) {
-      if (foe.team === player.team) continue;
-      nearestFoe = Math.min(nearestFoe, dist(foe, player));
+  // ---- I have the ball: dribble at goal, shoot in range, pass if pressed.
+  if (carrier === p) {
+    const goalDist = Math.hypot(oppGoalX - p.x, CENTER.y - p.y);
+    if (goalDist < PHYS.aiShootRange) {
+      out.shootFrac = 0.55;
+      out.shootAimErr = (state.rng.next() - 0.5) * 2 * PHYS.aiShootError;
+      return out;
     }
-    if (goalDist < 300 && Math.abs(player.y - GOAL_CENTRE_Y) < 150) {
-      world.shootBall(player, 0.45 + world.random() * 0.45, GOAL_CENTRE_Y + (world.random() - 0.5) * 70);
-      return;
+    const nearestFoe = foes.reduce((best, q) => (dist(q, p) < dist(best, p) ? q : best), foes[0]);
+    if (nearestFoe && dist(nearestFoe, p) < 34) {
+      out.pass = true;
+      return out;
     }
-    if (nearestFoe < 26 && world.random() < 0.09) {
-      world.passBall(player);
-      return;
-    }
-    const tx = goalX + (player.team === 0 ? -40 : 40);
-    const ty = clamp(player.y + (GOAL_CENTRE_Y - player.y) * 0.15, PITCH.y0 + 40, PITCH.y1 - 40);
-    world.movePlayer(player, tx, ty, dt, PLAYER.speed * 0.92);
-    return;
+    // Dribble at the goal with a gentle weave so the run reads as a run.
+    const weave = Math.sin(state.elapsed * 1.3 + p.id * 1.7) * 46;
+    const mv = toward(p, { x: oppGoalX - dir * 30, y: CENTER.y + weave });
+    out.mx = mv.mx;
+    out.my = mv.my;
+    out.sprint = dist(p, { x: oppGoalX, y: CENTER.y }) < 420;
+    return out;
   }
 
-  // The nearest two outfielders chase a loose ball; the rest hold shape.
-  if (carrier === null) {
+  // ---- My team has the ball: spread out and make runs ahead of it.
+  if (myTeamHasBall) {
+    const spot = {
+      x: p.home[0] + dir * 150,
+      y: p.home[1] + (carrier.y > CENTER.y ? -70 : 70) * (p.role === 'DF' ? 0.4 : 1),
+    };
+    const mv = toward(p, spot);
+    if (dist(p, spot) > 26) {
+      out.mx = mv.mx;
+      out.my = mv.my;
+    }
+    return out;
+  }
+
+  // ---- Loose ball: the nearest outfield player chases it.
+  if (!carrier) {
     const chasers = state.players
-      .filter((p) => p.team === player.team && !p.isGK)
+      .filter((q) => q.team === p.team && q.role !== 'GK')
       .sort((a, b) => dist(a, ball) - dist(b, ball));
-    if (chasers[0] === player || chasers[1] === player) {
-      const speed = Math.hypot(ball.vx, ball.vy) > 200
-        ? ball.x + ball.vx * 0.25
-        : ball.x;
-      world.movePlayer(player, speed, ball.y + ball.vy * 0.25, dt, PLAYER.speed);
-      return;
+    if (chasers[0] === p) {
+      const mv = toward(p, ball);
+      out.mx = mv.mx;
+      out.my = mv.my;
+      out.sprint = dist(p, ball) > 200;
+      return out;
     }
-    const spot = myTeamHasIt ? attackSpot(player, world) : defendSpot(player, world);
-    world.movePlayer(player, spot.x, spot.y, dt, PLAYER.speed * 0.85);
-    return;
+    // Everyone else drops goal-side of their mark.
+    const mark = { x: (myGoalX + p.home[0]) / 2, y: p.home[1] };
+    const mv = toward(p, mark);
+    if (dist(p, mark) > 20) {
+      out.mx = mv.mx;
+      out.my = mv.my;
+    }
+    return out;
   }
 
-  if (myTeamHasIt) {
-    const spot = attackSpot(player, world);
-    world.movePlayer(player, spot.x, spot.y, dt, PLAYER.speed * 0.9);
-    return;
-  }
-
-  // Defending: the two nearest press the carrier, the rest stay goal-side.
+  // ---- Defending: the nearest two press the carrier, the rest mark.
   const pressers = state.players
-    .filter((p) => p.team === player.team && !p.isGK)
+    .filter((q) => q.team === p.team && q.role !== 'GK')
     .sort((a, b) => dist(a, carrier) - dist(b, carrier));
-  if (pressers[0] === player || pressers[1] === player) {
-    const leadX = carrier.x + carrier.vx * 0.15;
-    const leadY = carrier.y + carrier.vy * 0.15;
-    world.movePlayer(player, leadX, leadY, dt, PLAYER.speed * 1.02);
-    return;
+  if (pressers[0] === p || pressers[1] === p) {
+    const mv = toward(p, carrier);
+    out.mx = mv.mx;
+    out.my = mv.my;
+    out.sprint = dist(p, carrier) > 120;
+    return out;
   }
-  const spot = defendSpot(player, world);
-  world.movePlayer(player, spot.x, spot.y, dt, PLAYER.speed * 0.85);
-}
-
-/**
- * Drive one player for a step. `isAttract` is true on the title screen, where the
- * human's side is AI too; the caller skips the controlled player otherwise.
- */
-export function updateAI(world, player, dt, isAttract) {
-  if (player.isGK) updateGoalkeeper(player, world, dt);
-  else updateOutfield(player, world, dt, isAttract);
+  // Mark goal-side: stand between my goal and the nearest opposing attacker.
+  const attackers = foes.filter((q) => q.role !== 'GK').sort((a, b) => dist(a, { x: myGoalX, y: CENTER.y }) - dist(b, { x: myGoalX, y: CENTER.y }));
+  const markTarget = attackers[0] || carrier;
+  const spot = {
+    x: myGoalX + (markTarget.x - myGoalX) * 0.55,
+    y: CENTER.y + (markTarget.y - CENTER.y) * 0.55,
+  };
+  const mv = toward(p, spot);
+  if (dist(p, spot) > 18) {
+    out.mx = mv.mx;
+    out.my = mv.my;
+  }
+  return out;
 }

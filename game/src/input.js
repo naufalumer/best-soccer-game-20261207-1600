@@ -1,97 +1,132 @@
-// Keyboard and mouse input, read in the game's 1280x720 logical space.
-// WASD or arrows move the controlled player, Space (hold to charge, release to
-// shoot) shoots, X or K passes, Shift sprints, P pauses, M mutes. Clicking the
-// pitch sets a run-to point; clicking anywhere else confirms (start / rematch).
-import { FIELD } from './config.js';
+// Keyboard + pointer input. Held keys are read every frame; edges (a press
+// or release) are latched once and must be taken exactly once per frame by
+// main.js, which passes cleared copies into the fixed steps — otherwise a
+// shot or pass would fire once per step in a slow frame.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
+const MOVE_KEYS = {
+  ArrowLeft: [-1, 0],
+  KeyA: [-1, 0],
+  ArrowRight: [1, 0],
+  KeyD: [1, 0],
+  ArrowUp: [0, -1],
+  KeyW: [0, -1],
+  ArrowDown: [0, 1],
+  KeyS: [0, 1],
+};
 
-export function createInput(canvas) {
-  const keys = new Set();
-  let actions = 0;
-  let moveTarget = null; // { x, y } in logical space, consumed by takeMoveTarget
-  let passPressed = false;
-  let shootDown = false; // held
-  let shootReleased = false; // edge: released this frame
+export class Input {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.keys = new Set();
+    this.shootHeld = false;
+    // Latched edges, cleared by their take* method.
+    this.shootPressedEdge = false;
+    this.shootReleasedEdge = false;
+    this.passEdge = false;
+    this.pauseEdge = false;
+    this.muteEdge = false;
+    this.clickEdge = false;
+    this.clickTarget = null;
+    this.onFirstGesture = null; // main.js hooks audio unlock here
 
-  function toLogical(event) {
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: (event.clientX - rect.left) * (FIELD.width / rect.width),
-      y: (event.clientY - rect.top) * (FIELD.height / rect.height),
-    };
+    window.addEventListener('keydown', (e) => this.onKeyDown(e));
+    window.addEventListener('keyup', (e) => this.onKeyUp(e));
+    canvas.addEventListener('pointerdown', (e) => this.onPointer(e));
   }
 
-  window.addEventListener('keydown', (event) => {
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(event.code)) event.preventDefault();
-    if (event.repeat) return;
-    keys.add(event.code);
-    if (event.code === 'Space') shootDown = true;
-    if (event.code === 'KeyX' || event.code === 'KeyK') passPressed = true;
-    if (event.code === 'Enter') actions |= ACTION_CONFIRM;
-    if (event.code === 'KeyP') actions |= ACTION_PAUSE;
-    if (event.code === 'KeyM') actions |= ACTION_MUTE;
-  });
-  window.addEventListener('keyup', (event) => {
-    keys.delete(event.code);
-    if (event.code === 'Space') {
-      shootDown = false;
-      shootReleased = true;
+  onKeyDown(e) {
+    if (MOVE_KEYS[e.code] || e.code === 'Space') e.preventDefault();
+    if (e.repeat) return;
+    this.keys.add(e.code);
+    if (e.code === 'Space') {
+      this.shootHeld = true;
+      this.shootPressedEdge = true;
     }
-  });
-  window.addEventListener('blur', () => {
-    keys.clear();
-    shootDown = false;
-  });
+    // Both X and K pass, so either hand can reach the key without looking.
+    if (e.code === 'KeyX' || e.code === 'KeyK') this.passEdge = true;
+    if (e.code === 'KeyP') this.pauseEdge = true;
+    if (e.code === 'KeyM') this.muteEdge = true;
+    if (this.onFirstGesture) this.onFirstGesture();
+  }
 
-  canvas.addEventListener('pointerdown', (event) => {
-    event.preventDefault();
-    moveTarget = toLogical(event);
-  });
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+  onKeyUp(e) {
+    this.keys.delete(e.code);
+    if (e.code === 'Space') {
+      this.shootHeld = false;
+      this.shootReleasedEdge = true;
+    }
+  }
 
-  function direction() {
+  onPointer(e) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * this.canvas.width;
+    const y = ((e.clientY - rect.top) / rect.height) * this.canvas.height;
+    this.clickTarget = { x, y };
+    this.clickEdge = true;
+    if (this.onFirstGesture) this.onFirstGesture();
+  }
+
+  // Normalised WASD / arrow movement vector for this frame.
+  moveVector() {
     let x = 0;
     let y = 0;
-    if (keys.has('KeyA') || keys.has('ArrowLeft')) x -= 1;
-    if (keys.has('KeyD') || keys.has('ArrowRight')) x += 1;
-    if (keys.has('KeyW') || keys.has('ArrowUp')) y -= 1;
-    if (keys.has('KeyS') || keys.has('ArrowDown')) y += 1;
-    if (x !== 0 && y !== 0) {
-      const inv = 1 / Math.hypot(x, y);
-      x *= inv;
-      y *= inv;
+    for (const code of this.keys) {
+      const d = MOVE_KEYS[code];
+      if (d) {
+        x += d[0];
+        y += d[1];
+      }
     }
-    return { x, y };
+    if (x === 0 && y === 0) return { x: 0, y: 0 };
+    const len = Math.hypot(x, y);
+    return { x: x / len, y: y / len };
   }
 
-  return {
-    direction,
-    sprint() { return keys.has('ShiftLeft') || keys.has('ShiftRight'); },
-    shootHeld() { return shootDown; },
-    takeShootRelease() {
-      const r = shootReleased;
-      shootReleased = false;
-      return r;
-    },
-    takePass() {
-      const p = passPressed;
-      passPressed = false;
-      return p;
-    },
-    takeMoveTarget() {
-      const t = moveTarget;
-      moveTarget = null;
-      return t;
-    },
-    takeActions() {
-      const a = actions;
-      actions = 0;
-      return a;
-    },
-    // Space doubles as confirm on the title / full-time screens.
-    confirmHeld() { return shootDown; },
-  };
+  isSprinting() {
+    return this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+  }
+
+  takeShootPressed() {
+    const v = this.shootPressedEdge;
+    this.shootPressedEdge = false;
+    return v;
+  }
+
+  takeShootRelease() {
+    const v = this.shootReleasedEdge;
+    this.shootReleasedEdge = false;
+    return v;
+  }
+
+  takePass() {
+    const v = this.passEdge;
+    this.passEdge = false;
+    return v;
+  }
+
+  takePause() {
+    const v = this.pauseEdge;
+    this.pauseEdge = false;
+    return v;
+  }
+
+  takeMute() {
+    const v = this.muteEdge;
+    this.muteEdge = false;
+    return v;
+  }
+
+  // A click's screen position; the edge is separate so main.js can tell a
+  // fresh click (start the match) from a held run-to target (keep running).
+  takeClick() {
+    const v = this.clickEdge;
+    this.clickEdge = false;
+    return v;
+  }
+
+  takeMoveTarget() {
+    const v = this.clickTarget;
+    this.clickTarget = null;
+    return v;
+  }
 }

@@ -1,99 +1,111 @@
-// Every tuning number, colour and name in one place. The playfield is a fixed
-// 1280x720 logical area; the renderer scales it to the window, so no rule below
-// depends on the screen size. Riverside Cup is five-a-side street soccer:
-// Crimson Rovers attack the right-hand goal, Azure Athletic the left.
-export const FIELD = { width: 1280, height: 720 };
+// Riverside Cup — Street Soccer: shared constants, palette, teams and pitch.
+// Every number the game uses lives here so the other modules stay small and
+// the pitch geometry can be reasoned about in one place.
 
-/** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
-export const STEP = 1 / 60;
+export const CANVAS = { width: 1280, height: 720 };
 
-/** The pitch, drawn with a border of stands and boards around it. */
-export const PITCH = { x0: 70, y0: 96, x1: 1210, y1: 664 };
-export const GOAL = { halfHeight: 60, depth: 26, crossbar: 34 };
-export const GOAL_CENTRE_Y = (PITCH.y0 + PITCH.y1) / 2;
+// The pitch: x0 is Crimson's goal line (they defend the left), x1 is Azure's
+// goal line (they defend the right). Crimson attack right, Azure attack left.
+export const PITCH = { x0: 44, y0: 84, x1: 1236, y1: 636 };
+export const CENTER = { x: 640, y: 360 };
 
-/** Real seconds of play in a match; the clock shows 90 minutes for these. */
-export const MATCH_SECONDS = 180;
-export const MINUTES_PER_SECOND = 90 / MATCH_SECONDS;
+// Goal mouth: centred on y = 360, half-height 64, net depth 26, crossbar 40.
+// A ball only counts as a goal while it is below the crossbar height.
+//
+// Goal credit is by the goal DEFENDED, not the goal attacked: the goal at x1
+// is Azure's goal, so a ball crossing x1 is Crimson's goal; a ball crossing
+// x0 is Azure's goal. Getting this backwards credits every goal to the
+// wrong team, so the check lives on this rule in world.js.
+export const GOAL = { halfHeight: 64, depth: 26, crossbar: 40 };
+export const GOAL_MOUTH = { top: CENTER.y - GOAL.halfHeight, bottom: CENTER.y + GOAL.halfHeight };
+export const BALL_RADIUS = 7;
 
-export const BALL = {
-  radius: 8,
-  friction: 0.4, // per second, exponential damping on the ground
-  gravity: 520, // pulls a rising shot back down, px/s^2
-  trapSpeed: 430, // a ball slower than this can be trapped
-  controlRadius: 18,
-  passSpeed: 560,
-  shotMinSpeed: 620,
-  shotMaxSpeed: 1140,
-  shotRise: 210, // vertical speed of a fully charged shot
+export const MATCH_SECONDS = 180; // 90 in-game minutes at 2 seconds a minute
+export const CELEBRATE_SECONDS = 3;
+export const KICKOFF_SECONDS = 1.2;
+
+export const PHYS = {
+  playerSpeed: 235,
+  sprintMult: 1.35,
+  dribbleMult: 0.82,
+  accel: 10, // velocity lerp rate per second
+  ballFriction: 0.55, // exponential damping per second on a loose ball
+  ballGravity: 1400, // px/s^2, pulls the ball's height back to the ground
+  trapSpeed: 260, // a loose ball slower than this can be trapped
+  trapRadius: 22,
+  passTrapRadius: 26,
+  stealRadius: 28,
+  stealTime: 0.45, // seconds pressed against a carrier to win the ball
+  keeperParryRadius: 24,
+  keeperCatchRadius: 26,
+  keeperDiveSpeed: 320,
+  keeperTrackSpeed: 230,
+  keeperReactTime: 0.15, // keeper freezes this long before diving at a shot
+  keeperShotTrigger: 420, // a fast ball this close to goal wakes the dive
+  keeperParryCooldown: 0.8,
+  keeperHoldTime: 0.7, // keeper holds a catch this long before distributing
+  shotMinSpeed: 550,
+  shotMaxSpeed: 1150,
+  chargeTime: 0.9, // seconds of holding SPACE for a full-power shot
+  shotRiseMin: 160, // vertical speed of a tapped shot
+  shotRiseMax: 300, // vertical speed of a full-power shot
+  passSpeed: 640,
+  passRise: 60,
+  sprintDrain: 22, // stamina per second while sprinting
+  sprintRegen: 15, // stamina per second while not sprinting
+  aiShootRange: 330, // AI carriers shoot inside this distance to goal
+  aiShootSpeed: 850,
+  aiShootError: 30, // AI aim wobble, px
 };
 
-export const PLAYER = {
-  radius: 13,
-  speed: 255,
-  sprintSpeed: 340,
-  goalkeeperSpeed: 235,
-  diveSpeed: 320,
-  accel: 2600,
-  staminaDrain: 22, // per second while sprinting
-  staminaRegen: 15, // per second while not sprinting
-  staminaMinSprint: 15,
-  stealSeconds: 0.45, // pressed against a carrier this long to win the ball
-  stealCooldown: 1.2,
+export const COLORS = {
+  pitchA: '#3d9b4f',
+  pitchB: '#379147',
+  line: 'rgba(255,255,255,0.85)',
+  stand: '#20242c',
+  standLine: '#2c313c',
+  gold: '#f5c542',
+  ball: '#f8fafc',
+  crimson: '#e5484d',
+  crimsonDark: '#a92c31',
+  azure: '#3e8ef7',
+  azureDark: '#2260b8',
+  crowd: ['#f5d0a9', '#e8b4b8', '#a9c6f5', '#f5f5f5', '#ffd166', '#c9f5a9'],
+  confetti: ['#f5c542', '#e5484d', '#3e8ef7', '#ffffff', '#7ee787', '#ff9f43'],
 };
 
-export const TEAM = {
-  crimson: {
+// Original squads. Index 0-4 are Crimson, 5-9 are Azure. The `home` spots are
+// the kickoff formation; the goalkeeper never leaves his own half.
+export const TEAMS = [
+  {
     name: 'Crimson Rovers',
-    short: 'CRIMSON',
-    shirt: '#e5484d',
-    trim: '#7a1d20',
-    socks: '#f5f5f5',
-    attacks: 1, // attacks the right-hand goal
+    short: 'CRI',
+    color: COLORS.crimson,
+    dark: COLORS.crimsonDark,
+    attackDir: 1, // attacks the right-hand goal (x1)
     players: [
-      { role: 'GK', name: 'Agus', number: 1, x: 104, y: 380 },
-      { role: 'DF', name: 'Budi', number: 4, x: 300, y: 212 },
-      { role: 'DF', name: 'Dewi', number: 5, x: 300, y: 548 },
-      { role: 'MF', name: 'Sinta', number: 8, x: 520, y: 380 },
-      { role: 'FW', name: 'Raka', number: 9, x: 700, y: 380 },
+      { name: 'Agus', num: 1, role: 'GK', home: [92, 360] },
+      { name: 'Budi', num: 4, role: 'DF', home: [330, 250] },
+      { name: 'Dewi', num: 5, role: 'DF', home: [330, 470] },
+      { name: 'Sinta', num: 8, role: 'MF', home: [540, 360] },
+      { name: 'Raka', num: 9, role: 'FW', home: [720, 360] },
     ],
   },
-  azure: {
+  {
     name: 'Azure Athletic',
-    short: 'AZURE',
-    shirt: '#3b82f6',
-    trim: '#173a75',
-    socks: '#f5f5f5',
-    attacks: -1, // attacks the left-hand goal
+    short: 'AZU',
+    color: COLORS.azure,
+    dark: COLORS.azureDark,
+    attackDir: -1, // attacks the left-hand goal (x0)
     players: [
-      { role: 'GK', name: 'Eko', number: 1, x: 1176, y: 380 },
-      { role: 'DF', name: 'Putra', number: 4, x: 980, y: 212 },
-      { role: 'DF', name: 'Maya', number: 5, x: 980, y: 548 },
-      { role: 'MF', name: 'Lestari', number: 8, x: 760, y: 380 },
-      { role: 'FW', name: 'Fajar', number: 9, x: 580, y: 380 },
+      { name: 'Eko', num: 1, role: 'GK', home: [1188, 360] },
+      { name: 'Putra', num: 4, role: 'DF', home: [950, 250] },
+      { name: 'Maya', num: 5, role: 'DF', home: [950, 470] },
+      { name: 'Lestari', num: 8, role: 'MF', home: [740, 360] },
+      { name: 'Fajar', num: 9, role: 'FW', home: [560, 360] },
     ],
   },
-};
+];
 
-export const PALETTE = {
-  grassA: '#3f9e4d',
-  grassB: '#379245',
-  line: 'rgba(255,255,255,0.92)',
-  lineSoft: 'rgba(255,255,255,0.55)',
-  stand: '#232a33',
-  standRoof: '#161c23',
-  board: '#d8dee6',
-  net: 'rgba(255,255,255,0.35)',
-  panel: '#10151c',
-  panelEdge: '#2b3644',
-  text: '#f2f5f7',
-  muted: '#9aa7b4',
-  gold: '#f2c94c',
-  ball: '#f8f8f2',
-  shadow: 'rgba(0,0,0,0.30)',
-};
-
-export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
-
-/** Where the best result is kept between visits (this browser only). */
-export const BEST_KEY = 'riverside-cup.best-goals';
+export const STORAGE_KEY = 'riverside-cup.best-goals';
+export const CROWD_COUNT = 240;

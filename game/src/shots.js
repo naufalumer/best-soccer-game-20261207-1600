@@ -1,144 +1,149 @@
-// The screenshot scenes behind ?shot=start|play|goal|end. Each one plays the real
-// rules forward from a fresh world, steered by a simple autopilot (chase the ball,
-// shoot when close to the goal, pass when pressed), so the frame is what a real
-// match looks like and the same seed always gives the same frame. The goal scene
-// strikes a real shot on goal; the end scene plays to the final whistle.
-import { GOAL, GOAL_CENTRE_Y, PITCH, STEP } from './config.js';
-import { EVENT_FULLTIME, EVENT_GOAL } from './world.js';
-import { updateAI } from './ai.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// ?shot= staging: the four dossier screenshots, driven through the real
+// rules. Each scene returns { screen, auto, script, ready }:
+//   screen  which screen main.js shows for the scene
+//   auto    true when every player (including the controlled one) is AI
+//   script  a per-frame input function for the controlled player, or null
+//   ready   when the scene is set and the driver may take the screenshot
+//
+// The goal scene stages through a real shot: Sinta charges and strikes at
+// the far bottom corner with the keeper first at the far (top) post, and
+// the goal, the celebration and the scorer all come from world.step.
+// The end scene presets its score, scorers and clock — staging, not faking:
+// the full-time whistle itself comes from the same rules in real matches.
 
-const START_SECONDS = 6;
-const PLAY_SECONDS = 35;
-const END_LIMIT_SECONDS = 600;
+import { CENTER, PHYS } from './config.js';
 
-/** Steer the controlled player for one step: chase, dribble, shoot, pass. */
-function autopilot(world, hold) {
-  const state = world.state;
-  const player = state.players[state.controlledId];
-  const ball = state.ball;
-  const goalX = world.goalXFor(0);
-  const ctrl = { mx: 0, my: 0, sprint: false, shootHeld: false, shootReleased: false, pass: false, moveTarget: null };
-  if (!player) return ctrl;
-  if (ball.carrier === player) {
-    const goalDist = Math.hypot(goalX - player.x, GOAL_CENTRE_Y - player.y);
-    if (goalDist < 330 && Math.abs(player.y - GOAL_CENTRE_Y) < 170) {
-      if (hold.shots < 22) {
-        ctrl.shootHeld = true;
-        hold.shots += 1;
-        ctrl.mx = player.team === 0 ? 1 : -1;
-        return ctrl;
-      }
-      if (hold.shots === 22) {
-        ctrl.shootReleased = true;
-        hold.shots += 1;
-        return ctrl;
-      }
-    }
-    hold.shots = 0;
-    ctrl.mx = player.team === 0 ? 1 : -1;
-    ctrl.my = GOAL_CENTRE_Y > player.y + 12 ? 0.4 : GOAL_CENTRE_Y < player.y - 12 ? -0.4 : 0;
-    let nearestFoe = Infinity;
-    for (const foe of state.players) {
-      if (foe.team === player.team) continue;
-      nearestFoe = Math.min(nearestFoe, Math.hypot(foe.x - player.x, foe.y - player.y));
-    }
-    if (nearestFoe < 30) ctrl.pass = true;
-    return ctrl;
+function place(state, name, x, y) {
+  const p = state.players.find((q) => q.name === name);
+  if (p) {
+    p.x = x;
+    p.y = y;
+    p.vx = 0;
+    p.vy = 0;
   }
-  const leadX = ball.x + ball.vx * 0.2;
-  const leadY = ball.y + ball.vy * 0.2;
-  const dx = leadX - player.x;
-  const dy = leadY - player.y;
-  const dist = Math.hypot(dx, dy) || 1;
-  ctrl.mx = dx / dist;
-  ctrl.my = dy / dist;
-  ctrl.sprint = dist > 220;
-  return ctrl;
+  return p;
 }
 
-function aiUpdate(world) {
-  return (player, dt, attract) => updateAI(world, player, dt, attract);
-}
+export function setupShot(world, name) {
+  const s = world.state;
 
-function stepMatch(world, seconds, until) {
-  const hold = { shots: 0 };
-  const ai = aiUpdate(world);
-  for (let i = 0; i < seconds / STEP; i += 1) {
-    const ctrl = autopilot(world, hold);
-    const events = world.step(STEP, ctrl, false, ai);
-    if (until && (events & until)) return events;
-    if (world.state.phase === 'over') return EVENT_FULLTIME;
+  if (name === 'start') {
+    // Title over a live match: 0-0 at 3', Sinta on the ball at midfield.
+    // Staged at elapsed 4 so the screenshot (~1.5 s later) still shows
+    // minute 3. Fajar is staged away from Sinta's spot — he starts on it
+    // in the kickoff formation and would press her at once. Sinta is
+    // script-driven (slow dribble, never shoots) so no goal can sneak
+    // onto the scoreboard behind the title before the shutter falls.
+    world.reset(0);
+    s.elapsed = 4;
+    s.phase = 'play';
+    const sinta = place(s, 'Sinta', 560, 360);
+    place(s, 'Raka', 720, 360);
+    place(s, 'Fajar', 700, 500);
+    s.ball.carrier = sinta;
+    s.ball.x = 572;
+    s.ball.y = CENTER.y;
+    const drift = () => ({ move: { x: 0.7, y: 0 }, sprint: false, shootHeld: false, shootReleased: false, passPressed: false, moveTarget: null });
+    return {
+      screen: 0,
+      auto: false,
+      script: drift,
+      ready: () => s.elapsed >= 4.5,
+    };
   }
-  return 0;
-}
 
-/**
- * Set `world` to the named scene (start, play, goal or end; any other name is
- * start) and return the screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  const ai = aiUpdate(world);
-  if (name !== 'play' && name !== 'goal' && name !== 'end') {
-    for (let i = 0; i < START_SECONDS / STEP; i += 1) world.step(STEP, null, true, ai);
-    return { screen: SCREEN_TITLE, best: 2 };
+  if (name === 'play') {
+    // Mid-match, 1-1 at 13', Raka on the ball driving at goal. Azure is
+    // staged deep in its own half: the driver polls __shotReady ~1.2 s
+    // after load, and a presser starting on top of Raka would steal the
+    // ball before the screenshot. From 250 px out nobody reaches him in
+    // time. Raka is script-driven (steady dribble, never shoots) so the
+    // scene cannot turn into a goal celebration before the shutter falls;
+    // staged at elapsed 24 so the screenshot still shows minute 13.
+    world.reset(0);
+    s.score = [1, 1];
+    s.scorers = [
+      { team: 0, name: 'Raka', minute: 6 },
+      { team: 1, name: 'Fajar', minute: 10 },
+    ];
+    s.elapsed = 24;
+    s.phase = 'play';
+    const raka = place(s, 'Raka', 620, 300);
+    place(s, 'Putra', 980, 140);
+    place(s, 'Maya', 980, 580);
+    place(s, 'Lestari', 600, 140);
+    place(s, 'Fajar', 520, 520);
+    s.ball.carrier = raka;
+    s.ball.x = 632;
+    s.ball.y = 300;
+    const drive = () => ({ move: { x: 0.99, y: 0.15 }, sprint: false, shootHeld: false, shootReleased: false, passPressed: false, moveTarget: null });
+    return {
+      screen: 1,
+      auto: false,
+      script: drive,
+      ready: () => s.ball.carrier === raka && s.elapsed >= 24,
+    };
   }
+
   if (name === 'goal') {
-    stepMatch(world, 6);
-    // Force open play so the strike below is judged by the rules, whatever the
-    // first six seconds produced (a goal, a kick-off, or nothing yet).
-    world.state.phase = 'play';
-    world.state.phaseTimer = 0;
-    world.state.goalFlash = null;
-    // The keeper is caught at the far post: put him where the previous six
-    // seconds left him and the strike is a coin toss, so set him to the top of
-    // his line and strike at the bottom corner instead. The goal itself still
-    // comes from the rules — the ball crossing the line in the mouth.
-    const keeper = world.state.players.find((p) => p.team === 1 && p.isGK);
-    if (keeper) {
-      keeper.x = PITCH.x1 - 26;
-      keeper.y = GOAL_CENTRE_Y - GOAL.halfHeight + 30;
-      keeper.vx = 0;
-      keeper.vy = 0;
-      keeper.diveTimer = 0;
-      keeper.saveCooldown = 0;
-    }
-    const ball = world.state.ball;
-    ball.carrier = null;
-    ball.x = 980;
-    ball.y = 210;
-    ball.z = 0;
-    const dx = PITCH.x1 - ball.x;
-    const dy = 425 - ball.y;
-    const dist = Math.hypot(dx, dy);
-    ball.vx = (dx / dist) * 1150;
-    ball.vy = (dy / dist) * 1150;
-    ball.vz = 30;
-    ball.lastTouch = 0;
-    const hold = { shots: 0 };
-    for (let i = 0; i < 4 / STEP; i += 1) {
-      const events = world.step(STEP, autopilot(world, hold), false, ai);
-      if (events & EVENT_GOAL) break;
-      if (world.state.phase === 'celebrate') break;
-    }
-    for (let i = 0; i < 0.8 / STEP; i += 1) world.step(STEP, autopilot(world, hold), false, ai);
-    return { screen: SCREEN_PLAY, best: world.state.score[0] };
+    // GOAL! Sinta at 3': she charges a full-power shot at the far bottom
+    // corner while Eko starts at the far (top) post. The Azure outfield
+    // is staged deep so nobody can reach her during the charge. Staged
+    // at elapsed 4: the charge (0.9 s) plus the flight puts the goal at
+    // ~5.1 s, still minute 3 on the banner.
+    world.reset(0);
+    s.elapsed = 4;
+    s.phase = 'play';
+    const sinta = place(s, 'Sinta', 1050, 300);
+    place(s, 'Eko', 1224, 312);
+    place(s, 'Putra', 700, 200);
+    place(s, 'Maya', 700, 500);
+    place(s, 'Lestari', 850, 430);
+    place(s, 'Fajar', 880, 260);
+    s.ball.carrier = sinta;
+    s.ball.x = 1062;
+    s.ball.y = 300;
+    let scriptT = 0;
+    let released = false;
+    const script = (dt) => {
+      scriptT += dt;
+      const held = scriptT < PHYS.chargeTime && !released;
+      let shootReleased = false;
+      if (scriptT >= PHYS.chargeTime && !released) {
+        released = true;
+        shootReleased = true;
+      }
+      return { move: { x: 0, y: 0 }, sprint: false, shootHeld: held, shootReleased, passPressed: false, moveTarget: null };
+    };
+    return {
+      screen: 1,
+      auto: false,
+      script,
+      ready: () => s.phase === 'celebrate' && s.celebrateT < 2.85,
+    };
   }
+
   if (name === 'end') {
-    // A match already played: 2–1 to Crimson, three goals on the scoresheet,
-    // and the clock at 89 minutes. Play to the whistle from there.
-    world.state.score = [2, 1];
-    world.state.scorers = [
+    // Full time, Crimson win 2-1, scorers listed with their minutes.
+    // The best-goals record reflects this match too: a staged 2-goal
+    // haul is still a haul, and "0 goals" under a 2-1 win reads as a bug.
+    world.reset(0);
+    s.score = [2, 1];
+    s.scorers = [
       { team: 0, name: 'Raka', minute: 23 },
       { team: 1, name: 'Fajar', minute: 41 },
       { team: 0, name: 'Sinta', minute: 67 },
     ];
-    world.state.elapsed = 178;
-    stepMatch(world, 20);
-    const over = world.state.phase === 'over';
-    return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: 2 };
+    s.bestGoals = Math.max(s.bestGoals, s.score[0]);
+    s.elapsed = 180;
+    s.phase = 'over';
+    return {
+      screen: 3,
+      auto: true,
+      script: null,
+      ready: () => true,
+    };
   }
-  stepMatch(world, PLAY_SECONDS);
-  return { screen: SCREEN_PLAY, best: world.state.score[0] };
+
+  throw new Error(`unknown shot scene: ${name}`);
 }
